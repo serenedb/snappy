@@ -46,6 +46,10 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #if SNAPPY_RVV_1 || SNAPPY_RVV_0_7
 #define SNAPPY_HAVE_RVV 1
 #include <riscv_vector.h>
@@ -286,6 +290,24 @@ static inline std::pair<size_t, bool> FindMatchLength(const char* s1,
   SNAPPY_PREFETCH(s1 + 64);
   SNAPPY_PREFETCH(s2 + 64);
 
+#if defined(__AVX2__)
+  // Long matches: skip their equal 32-byte blocks, then let the loop below
+  // find the mismatch in its 8-byte block.
+  while (SNAPPY_PREDICT_TRUE(s2 <= s2_limit - 48)) {
+    const uint32_t neq = ~static_cast<uint32_t>(_mm256_movemask_epi8(
+        _mm256_cmpeq_epi8(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s1 + matched)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2)))));
+    if (neq != 0) {
+      const size_t equal_blocks = Bits::FindLSBSetNonZero(neq) & ~7u;
+      s2 += equal_blocks;
+      matched += equal_blocks;
+      break;
+    }
+    s2 += 32;
+    matched += 32;
+  }
+#endif
   // Find out how long the match is. We loop over the data 64 bits at a
   // time until we find a 64-bit block that doesn't match; then we find
   // the first non-matching bit and use that to calculate the total
