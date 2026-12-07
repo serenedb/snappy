@@ -88,6 +88,10 @@ inline void V128_StoreU(V128* dst, V128 val);
 // Each packed integer in the shuffle mask must be in [0,16).
 inline V128 V128_Shuffle(V128 input, V128 shuffle_mask);
 
+// Shuffle the packed 8-bit integers of |lo| followed by |hi| using a shuffle
+// mask. Each packed integer in the shuffle mask must be in [0,32).
+inline V128 V128_Shuffle2(V128 lo, V128 hi, V128 shuffle_mask);
+
 // Constructs V128 with 16 chars |c|.
 inline V128 V128_DupChar(char c);
 
@@ -100,6 +104,14 @@ inline void V128_StoreU(V128* dst, V128 val) { _mm_storeu_si128(dst, val); }
 
 inline V128 V128_Shuffle(V128 input, V128 shuffle_mask) {
   return _mm_shuffle_epi8(input, shuffle_mask);
+}
+
+inline V128 V128_Shuffle2(V128 lo, V128 hi, V128 shuffle_mask) {
+  // PSHUFB zeroes the bytes whose index has its top bit set: adding 0x70 sets
+  // it for the indexes into |hi|, subtracting 16 for the indexes into |lo|.
+  return _mm_or_si128(
+      _mm_shuffle_epi8(lo, _mm_add_epi8(shuffle_mask, _mm_set1_epi8(0x70))),
+      _mm_shuffle_epi8(hi, _mm_sub_epi8(shuffle_mask, _mm_set1_epi8(16))));
 }
 
 inline V128 V128_DupChar(char c) { return _mm_set1_epi8(c); }
@@ -120,6 +132,12 @@ inline void V128_StoreU(V128* dst, V128 val) {
 inline V128 V128_Shuffle(V128 input, V128 shuffle_mask) {
   assert(vminvq_u8(shuffle_mask) >= 0 && vmaxvq_u8(shuffle_mask) <= 15);
   return vqtbl1q_u8(input, shuffle_mask);
+}
+
+inline V128 V128_Shuffle2(V128 lo, V128 hi, V128 shuffle_mask) {
+  assert(vmaxvq_u8(shuffle_mask) <= 31);
+  const uint8x16x2_t table = {{lo, hi}};
+  return vqtbl2q_u8(table, shuffle_mask);
 }
 
 inline V128 V128_DupChar(char c) { return vdupq_n_u8(c); }

@@ -98,6 +98,7 @@ using internal::V128;
 using internal::V128_Load;
 using internal::V128_LoadU;
 using internal::V128_Shuffle;
+using internal::V128_Shuffle2;
 using internal::V128_StoreU;
 using internal::V128_DupChar;
 #endif
@@ -326,6 +327,49 @@ alignas(16) constexpr std::array<std::array<char, sizeof(V128)>,
         /*index_offset=*/16,
         /*pattern_sizes_minus_one=*/make_index_sequence<16>());
 
+// Patterns of 17 to 47 bytes: the 16 bytes at |index_offset| (16, 32 or 48)
+// of the extended pattern are shuffled by V128_Shuffle2 from 2 V128, the first
+// 16 bytes of the pattern and the 16 bytes from WidePatternSecond().
+inline constexpr int WidePatternSecond(int index_offset, int pattern_size) {
+  return pattern_size >= 32 && index_offset == 32 ? 32 : 16;
+}
+
+inline constexpr char WidePatternMaskByte(int index_offset, int pattern_size,
+                                          int pattern_index) {
+  return static_cast<char>(
+      pattern_index < 16
+          ? pattern_index
+          : pattern_index - WidePatternSecond(index_offset, pattern_size) +
+                16);
+}
+
+template <size_t... indexes>
+inline constexpr std::array<char, sizeof...(indexes)> MakeWidePatternMaskBytes(
+    int index_offset, int pattern_size, index_sequence<indexes...>) {
+  return {WidePatternMaskByte(
+      index_offset, pattern_size,
+      (index_offset + static_cast<int>(indexes)) % pattern_size)...};
+}
+
+template <size_t... pattern_sizes_minus_17>
+inline constexpr std::array<std::array<char, sizeof(V128)>,
+                            sizeof...(pattern_sizes_minus_17)>
+MakeWidePatternMaskBytesTable(int index_offset,
+                              index_sequence<pattern_sizes_minus_17...>) {
+  return {MakeWidePatternMaskBytes(
+      index_offset, static_cast<int>(pattern_sizes_minus_17) + 17,
+      make_index_sequence</*indexes=*/sizeof(V128)>())...};
+}
+
+alignas(16) constexpr std::array<
+    std::array<std::array<char, sizeof(V128)>, 31>, 3> wide_pattern_masks = {
+    MakeWidePatternMaskBytesTable(/*index_offset=*/16,
+                                  make_index_sequence<31>()),
+    MakeWidePatternMaskBytesTable(/*index_offset=*/32,
+                                  make_index_sequence<31>()),
+    MakeWidePatternMaskBytesTable(/*index_offset=*/48,
+                                  make_index_sequence<31>())};
+
 SNAPPY_ATTRIBUTE_ALWAYS_INLINE
 static inline V128 LoadPattern(const char* src, const size_t pattern_size) {
   V128 generation_mask = V128_Load(reinterpret_cast<const V128*>(
@@ -351,6 +395,36 @@ LoadPatternAndReshuffleMask(const char* src, const size_t pattern_size) {
   V128 reshuffle_mask = V128_Load(reinterpret_cast<const V128*>(
       pattern_reshuffle_masks[pattern_size - 1].data()));
   return {pattern, reshuffle_mask};
+}
+
+#endif  // SNAPPY_HAVE_VECTOR_BYTE_SHUFFLE
+
+#if SNAPPY_HAVE_VECTOR_BYTE_SHUFFLE
+// The 64 bytes of a copy of offset 17 to 47, shuffled from the pattern before
+// dst, all loaded first: copying 16 bytes at a time would load bytes just
+// stored, and wait for the stores. Out of line: rare, it would otherwise weigh
+// on the decompression loop.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static bool Copy64BytesWithWidePattern(char* dst, size_t offset) {
+  const char* const src = dst - offset;
+  // Uninitialized bytes are masked out by the shuffle masks.
+  SNAPPY_ANNOTATE_MEMORY_IS_INITIALIZED(dst, 64 - offset);
+  const V128 first = V128_LoadU(reinterpret_cast<const V128*>(src));
+  V128 second[3];
+  for (int i = 0; i < 3; i++) {
+    second[i] = V128_LoadU(reinterpret_cast<const V128*>(
+        src + WidePatternSecond(16 * (i + 1), static_cast<int>(offset))));
+  }
+  V128_StoreU(reinterpret_cast<V128*>(dst), first);
+  for (int i = 0; i < 3; i++) {
+    const V128 mask = V128_Load(reinterpret_cast<const V128*>(
+        wide_pattern_masks[i][offset - 17].data()));
+    V128_StoreU(reinterpret_cast<V128*>(dst) + 1 + i,
+                V128_Shuffle2(first, second[i], mask));
+  }
+  return true;
 }
 
 #endif  // SNAPPY_HAVE_VECTOR_BYTE_SHUFFLE
@@ -398,6 +472,8 @@ static inline bool Copy64BytesWithPatternExtension(char* dst, size_t offset) {
       }
     }
   }
+  // From 48 on, only the last of the copies below loads bytes just stored.
+  if (offset < 48) return Copy64BytesWithWidePattern(dst, offset);
 #else
   if (SNAPPY_PREDICT_TRUE(offset < 16)) {
     if (SNAPPY_PREDICT_FALSE(offset == 0)) return false;
